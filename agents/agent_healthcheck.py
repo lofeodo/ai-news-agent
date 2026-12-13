@@ -16,7 +16,7 @@
 # looks healthy or not -- a weekly heartbeat, not just a failure alert.
 # Never touches the subscribers collection or the subscriber send path. The
 # only email this can send goes to ALERT_EMAIL, via the same send_email()
-# helper agent4 uses for real sends — reused for the SendGrid call only.
+# helper agent4 uses for real sends — reused for the mail call only.
 
 import os
 import sys
@@ -30,7 +30,7 @@ import topics
 import widget_report
 from config import GCP_PROJECT_ID, FIRESTORE_COLLECTION, USE_FIRESTORE, ALERT_EMAIL, parse_started_at
 
-import agent4_send  # reuse send_email() / _get_sendgrid_api_key() only
+import agent4_send  # reuse send_email() / get_mail_credential() only
 
 NEWSLETTER_NAME = "Latent SpaceMail"
 
@@ -388,7 +388,7 @@ def _notify(message: str, healthy: bool, mode: str = "send") -> None:
         html_body = f"<pre style=\"font-family:monospace;white-space:pre-wrap;\">{escaped}</pre>"
 
     try:
-        api_key = agent4_send._get_sendgrid_api_key()
+        api_key = agent4_send.get_mail_credential()
         agent4_send.send_email(api_key, ALERT_EMAIL, html_body, subject)
         print(f"[healthcheck]  Report sent to {ALERT_EMAIL} ({status})", flush=True)
     except Exception as e:

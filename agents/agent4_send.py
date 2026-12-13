@@ -1,7 +1,10 @@
 # agents/agent4_send.py
 #
 # Reads the composed newsletter HTML from Firestore (cloud) or local file (local),
-# then sends it via SendGrid.
+# then sends it via SendGrid, or via Gmail when MAIL_BACKEND=gmail.
+#
+# Personal mode (PERSONAL_SEND_TO): the newsletter goes to that one address and the
+# subscriber list is never queried. Links to the website are removed from the email.
 #
 # Cloud mode: queries the `subscribers` collection for active subscribers and
 # sends a personalized copy to each one (per-subscriber unsubscribe + preferences
@@ -23,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import gmail_send
 import run_kind
 import topics
 from config import (
@@ -44,6 +48,12 @@ SENDER_EMAIL         = "newsletter@lofeodo.com"
 SENDER_NAME          = "Latent SpaceMail"
 SENDGRID_SECRET_NAME = "sendgrid-api-key"
 SENDGRID_TIMEOUT_SECONDS = 30
+
+# "sendgrid" (default) or "gmail" (GMAIL_USER + app password, agents/gmail_send.py). The health check sends
+# through the same backend.
+MAIL_BACKEND             = os.environ.get("MAIL_BACKEND", "sendgrid").strip().lower()
+GMAIL_USER               = os.environ.get("GMAIL_USER", "").strip()
+GMAIL_SECRET_NAME        = "gmail-app-password"
 USE_SECRET_MANAGER   = os.environ.get("USE_SECRET_MANAGER", "false").lower() == "true"
 
 # Public base URL of the agent-subscriptions service — used to build each
@@ -64,6 +74,10 @@ TEST_RECIPIENT_EMAIL = os.environ.get("TEST_RECIPIENT_EMAIL", "")
 # send only to this address. Used for test-send jobs that must not reach
 # real subscribers.
 TEST_SEND_TO = os.environ.get("TEST_SEND_TO", "")
+
+# Cloud-mode personal newsletter: if set, the weekly release issue goes to this address only.
+# Unlike TEST_SEND_TO it never picks a debug run, and a re-run does not mail the same issue twice.
+PERSONAL_SEND_TO = os.environ.get("PERSONAL_SEND_TO", "").strip()
 
 # How old the newsletter agent4 found is allowed to be before agent4 refuses
 # to send it. _load_latest_newsletter() queries for the most recent
@@ -146,6 +160,31 @@ def _get_sendgrid_api_key() -> str:
         return key
 
 
+def _get_gmail_app_password() -> str:
+    """Load the Gmail app password from Secret Manager (cloud) or env var (local). Google shows it in groups
+    of four separated by spaces, which are not part of it."""
+    if USE_SECRET_MANAGER:
+        from google.cloud import secretmanager
+        client   = secretmanager.SecretManagerServiceClient()
+        name     = f"projects/{GCP_PROJECT_ID}/secrets/{GMAIL_SECRET_NAME}/versions/latest"
+        password = client.access_secret_version(request={"name": name}).payload.data.decode("utf-8")
+    else:
+        password = os.environ.get("GMAIL_APP_PASSWORD", "")
+    password = "".join(password.split())
+    if not password:
+        raise RuntimeError("the Gmail app password is empty")
+    return password
+
+
+def get_mail_credential() -> str:
+    """The credential send_email() needs for the configured MAIL_BACKEND."""
+    if MAIL_BACKEND == "gmail":
+        return _get_gmail_app_password()
+    if MAIL_BACKEND == "sendgrid":
+        return _get_sendgrid_api_key()
+    raise RuntimeError(f"unknown MAIL_BACKEND {MAIL_BACKEND!r}; expected 'sendgrid' or 'gmail'")
+
+
 def build_payload(to_email: str, html_body: str, subject: str, click_run_id: str | None = None,
                   sender_name: str = SENDER_NAME) -> dict:
     """The SendGrid v3 mail/send body. With `click_run_id` it also turns on SendGrid click tracking for this
@@ -168,7 +207,10 @@ def build_payload(to_email: str, html_body: str, subject: str, click_run_id: str
 
 def send_email(api_key: str, to_email: str, html_body: str, subject: str, click_run_id: str | None = None,
                sender_name: str = SENDER_NAME) -> None:
-    """Send one email. Raises on non-2xx (urllib raises on 4xx/5xx)."""
+    """Send one email. Raises on non-2xx (urllib raises on 4xx/5xx) or any SMTP error."""
+    if MAIL_BACKEND == "gmail":
+        gmail_send.send(GMAIL_USER, api_key, to_email, html_body, subject, sender_name)
+        return
     import urllib.request
     payload = json.dumps(build_payload(to_email, html_body, subject, click_run_id, sender_name)).encode("utf-8")
 
@@ -204,6 +246,15 @@ def _personalize(html: str, token: str, topic: str = topics.DEFAULT_TOPIC) -> st
     html = html.replace("{{UNSUBSCRIBE_URL}}", unsub_link)
     html = html.replace("{{PREFERENCES_URL}}", prefs_link)
     return html
+
+
+# The footer line holding the two links, and nothing else.
+_FOOTER_LINKS_RE = re.compile(r'<p [^>]*>\s*<a href="\{\{UNSUBSCRIBE_URL\}\}".*?\{\{PREFERENCES_URL\}\}.*?</p>', re.DOTALL)
+
+
+def _strip_site_links(html: str) -> str:
+    """Remove everything that points at the website (share strip, unsubscribe and preferences links)."""
+    return _FOOTER_LINKS_RE.sub("", _SHARE_RE.sub("", html))
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +548,20 @@ def _active_subscribers(db, topic: str = topics.DEFAULT_TOPIC) -> list[dict]:
     return [d for d in (s.to_dict() for s in docs) if subscriptions_model.is_subscribed(d, topic)]
 
 
+def _personal_recipient(db) -> list[dict]:
+    """The one recipient of personal mode, with the language and section preferences saved for that address
+    (if any). Reads only that address's own record, whether or not it is still subscribed."""
+    recipient = {"email": PERSONAL_SEND_TO, "token": "PERSONAL"}
+    try:
+        for snap in db.collection(SUBSCRIBERS_COLLECTION).where("email", "==", PERSONAL_SEND_TO.lower()).stream():
+            saved = snap.to_dict() or {}
+            recipient.update({k: saved[k] for k in ("prefs", "uid") if saved.get(k)})
+            break
+    except Exception as e:
+        print(f"  [warn]  could not read saved preferences: {type(e).__name__}; using defaults", flush=True)
+    return [recipient]
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -537,8 +602,10 @@ def _send_all(db, loaded: LoadedNewsletter, subscribers: list, start_time) -> No
         except Exception as e:
             print(f"  [warn]  failed to load section configs: {e} — using defaults", flush=True)
 
-    api_key = _get_sendgrid_api_key()
-    click_run_id = _prepare_click_tracking(db, loaded.run_id, loaded.doc) if CLICK_TRACKING else None
+    api_key = get_mail_credential()
+    # Click tracking is a SendGrid feature.
+    track_clicks = CLICK_TRACKING and MAIL_BACKEND == "sendgrid"
+    click_run_id = _prepare_click_tracking(db, loaded.run_id, loaded.doc) if track_clicks else None
 
     # Test sends (TEST_SEND_TO) never read or write markers, so one cannot mark a real subscriber's address.
     use_markers  = not TEST_SEND_TO
@@ -583,6 +650,8 @@ def _send_all(db, loaded: LoadedNewsletter, subscribers: list, start_time) -> No
             except Exception as e:
                 print(f"  [warn]  section config failed for {email}: {e} — using default", flush=True)
 
+        if PERSONAL_SEND_TO:
+            html = _strip_site_links(html)
         personalized = _personalize(html, token, loaded.topic)
         try:
             send_email(api_key, email, personalized, subject, click_run_id=click_run_id, **send_kw)
@@ -649,7 +718,7 @@ def _send_all(db, loaded: LoadedNewsletter, subscribers: list, start_time) -> No
 
 
 def run(run_id: str, topic: str | None = None):
-    """Read newsletter HTML and send via SendGrid.
+    """Read newsletter HTML and send it.
 
     Cloud mode: per-subscriber send loop over the active subscribers of `topic` (main.py passes ?topic=<id>;
     none means the AI newsletter, the original send).
@@ -680,7 +749,7 @@ def run(run_id: str, topic: str | None = None):
 
         # In local mode there is no subscriber token; substitute empty-ish
         # links so the placeholders don't ship raw. (Local test only.)
-        api_key = _get_sendgrid_api_key()
+        api_key = get_mail_credential()
         local_html = _personalize(html, token="LOCAL-TEST")
         try:
             send_email(api_key, TEST_RECIPIENT_EMAIL, local_html, subject)
@@ -701,6 +770,13 @@ def run(run_id: str, topic: str | None = None):
         if TEST_SEND_TO:
             print(f"[agent4]  TEST_SEND_TO override — sending only to {TEST_SEND_TO}", flush=True)
             subscribers = [{"email": TEST_SEND_TO, "token": "TEST-SEND"}]
+        elif PERSONAL_SEND_TO:
+            print("[agent4]  personal mode: sending to one address, subscriber list not used", flush=True)
+            subscribers = _personal_recipient(db)
+        elif MAIL_BACKEND == "gmail":
+            # The Gmail account is for the owner's own copy. Never mail the subscriber list from it because
+            # a setting went missing in a redeploy.
+            raise RuntimeError("MAIL_BACKEND=gmail needs PERSONAL_SEND_TO (or TEST_SEND_TO); refusing to mail subscribers")
         else:
             subscribers = _active_subscribers(db, **topic_kw)
         print(f"[agent4]  {len(subscribers)} active subscriber(s)", flush=True)

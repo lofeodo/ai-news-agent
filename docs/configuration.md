@@ -20,6 +20,9 @@ Credentials (API keys and similar) are supplied to the services at runtime and a
 | `TOPIC` | local runs | Which topic profile the local agents build (`python orchestrator.py --topic finance` sets it); default `ai`. In cloud mode every agent reads the topic from the run doc instead |
 | `TEST_RECIPIENT_EMAIL` | agent4 | Local mode: single send address |
 | `TEST_SEND_TO` | agent4 | Cloud mode override: skip subscriber list, send only here |
+| `PERSONAL_SEND_TO` | agent4 | Cloud mode, personal newsletter: the weekly release issue goes only to this address (its saved preferences still apply), the subscriber list is not read, and links to the website are removed. Unset = send to subscribers |
+| `MAIL_BACKEND` | agent4, healthcheck | `sendgrid` (default) or `gmail` (SMTP with an app password, `agents/gmail_send.py`). With `gmail`, agent4 refuses to run without `PERSONAL_SEND_TO` or `TEST_SEND_TO` |
+| `GMAIL_USER` / `GMAIL_APP_PASSWORD` | agent4, healthcheck | The sending Gmail account, and its app password (local only; in the cloud it is the `gmail-app-password` secret) |
 | `SERVICE_BASE_URL` | agent4, agent_subscriptions | Public URL of the subscription API service |
 | `FRONTEND_BASE_URL` | agent3, agent4, agent_subscriptions | Public URL of the Firebase Hosting frontend — must be `https://newsletter.lofeodo.com` on every service that sets it; a mismatch here silently breaks the `{{PREFERENCES_URL}}` link in every sent newsletter |
 | `ALLOWED_ORIGINS` | main.py (subscriptions) | Comma-separated CORS origins; required in production |
